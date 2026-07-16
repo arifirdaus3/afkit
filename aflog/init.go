@@ -13,6 +13,7 @@ import (
 type Option struct {
 	Env     string
 	AppName string
+	Level   string
 }
 type LogContextKey string
 
@@ -37,20 +38,30 @@ func New(opt Option) error {
 		zapCfg.EncoderConfig.MessageKey = "message"
 		zapCfg.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
 	}
+	if opt.Level != "" {
+		lvl, err := zap.ParseAtomicLevel(opt.Level)
+		if err != nil {
+			return fmt.Errorf("aflog: level %q: %w", opt.Level, err)
+		}
+		zapCfg.Level = lvl
+	}
 	zapCfg.EncoderConfig.FunctionKey = "func"
 	zapCfg.EncoderConfig.CallerKey = "caller"
-	segment := projectRootSegmentFromCwd()
-	zapCfg.EncoderConfig.EncodeCaller = makeCallerEncoder(segment)
+	zapCfg.EncoderConfig.EncodeCaller = zapcore.ShortCallerEncoder
 	var err error
-	zlog, err = zapCfg.Build(zap.AddCaller(), zap.AddCallerSkip(1), zap.Fields(
-		zap.String("service", opt.AppName), zap.String("environment", opt.Env),
-	))
+	zlog, err = zapCfg.Build(
+		zap.AddCaller(),
+		zap.AddCallerSkip(1),
+		zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+			return &shortFuncCore{Core: core}
+		}),
+		zap.Fields(
+			zap.String("service", opt.AppName), zap.String("environment", opt.Env),
+		),
+	)
 	return err
 }
 
-// projectRootSegmentFromCwd returns the current working directory's base name,
-// which commonly corresponds to the project root folder (e.g., "afkit").
-// On error, returns an empty string.
 func projectRootSegmentFromCwd() string {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -63,18 +74,31 @@ func projectRootSegmentFromCwd() string {
 	return base
 }
 
-// makeCallerEncoder builds a zapcore.CallerEncoder that trims the path to start
-// from the provided segment (e.g., repo root name). If segment is empty or not
-// found in the path, it falls back to the full path provided by zap.
-func makeCallerEncoder(segment string) zapcore.CallerEncoder {
-	return func(c zapcore.EntryCaller, enc zapcore.PrimitiveArrayEncoder) {
-		file := strings.ReplaceAll(c.File, "\\", "/")
-		if segment != "" {
-			marker := "/" + segment + "/"
-			if j := strings.Index(file, marker); j >= 0 {
-				file = file[j+1:]
-			}
-		}
-		enc.AppendString(fmt.Sprintf("%s:%d", file, c.Line))
+func shortFunction(name string) string {
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		return name[i+1:]
 	}
+	return name
+}
+
+type shortFuncCore struct {
+	zapcore.Core
+}
+
+func (c *shortFuncCore) With(fields []zapcore.Field) zapcore.Core {
+	return &shortFuncCore{Core: c.Core.With(fields)}
+}
+
+func (c *shortFuncCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if c.Enabled(ent.Level) {
+		return ce.AddCore(ent, c)
+	}
+	return ce
+}
+
+func (c *shortFuncCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	if ent.Caller.Defined {
+		ent.Caller.Function = shortFunction(ent.Caller.Function)
+	}
+	return c.Core.Write(ent, fields)
 }

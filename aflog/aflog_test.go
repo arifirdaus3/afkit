@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,6 +156,87 @@ func TestDPanic_UsesLoggerBehavior(t *testing.T) {
 	}
 }
 
+func TestNew_Level(t *testing.T) {
+	tests := []struct {
+		name     string
+		env      string
+		level    string
+		enabled  []zapcore.Level
+		disabled []zapcore.Level
+	}{
+		{
+			name:     "explicit_warn",
+			env:      "production",
+			level:    "warn",
+			enabled:  []zapcore.Level{zapcore.WarnLevel, zapcore.ErrorLevel},
+			disabled: []zapcore.Level{zapcore.DebugLevel, zapcore.InfoLevel},
+		},
+		{
+			name:     "explicit_debug",
+			env:      "production",
+			level:    "debug",
+			enabled:  []zapcore.Level{zapcore.DebugLevel, zapcore.InfoLevel},
+			disabled: nil,
+		},
+		{
+			name:     "empty_keeps_production_default",
+			env:      "production",
+			level:    "",
+			enabled:  []zapcore.Level{zapcore.InfoLevel, zapcore.WarnLevel},
+			disabled: []zapcore.Level{zapcore.DebugLevel},
+		},
+		{
+			name:     "empty_keeps_local_default",
+			env:      "local",
+			level:    "",
+			enabled:  []zapcore.Level{zapcore.DebugLevel, zapcore.InfoLevel},
+			disabled: nil,
+		},
+		{
+			name:     "case_insensitive",
+			env:      "production",
+			level:    "ERROR",
+			enabled:  []zapcore.Level{zapcore.ErrorLevel},
+			disabled: []zapcore.Level{zapcore.DebugLevel, zapcore.InfoLevel, zapcore.WarnLevel},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			zlog = nil
+			defer func() { zlog = nil }()
+
+			if err := New(Option{Env: tt.env, AppName: "level-test", Level: tt.level}); err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			core := zlog.Core()
+			for _, lv := range tt.enabled {
+				if !core.Enabled(lv) {
+					t.Fatalf("expected %v enabled", lv)
+				}
+			}
+			for _, lv := range tt.disabled {
+				if core.Enabled(lv) {
+					t.Fatalf("expected %v disabled", lv)
+				}
+			}
+		})
+	}
+}
+
+func TestNew_InvalidLevel(t *testing.T) {
+	zlog = nil
+	defer func() { zlog = nil }()
+
+	err := New(Option{Env: "production", AppName: "level-test", Level: "nope"})
+	if err == nil {
+		t.Fatal("expected error for invalid level")
+	}
+	if zlog != nil {
+		t.Fatal("expected zlog unchanged (nil) after invalid level")
+	}
+}
+
 func TestProjectRootSegmentFromCwd(t *testing.T) {
 	old, _ := os.Getwd()
 	defer func() { _ = os.Chdir(old) }()
@@ -175,26 +257,108 @@ func TestProjectRootSegmentFromCwd(t *testing.T) {
 	}
 }
 
-func TestMakeCallerEncoder_TrimsFromSegment(t *testing.T) {
-	enc := makeCallerEncoder("afkit")
-	// simulate a windows-style path which should be normalized internally
-	file := `C:\Project\Go\lion-parcel\afkit\aflog\init.go`
-	c := zapcore.NewEntryCaller(0, file, 42, true)
+func TestShortFunction(t *testing.T) {
+	t.Parallel()
 
-	// capture what the encoder appends using a minimal PrimitiveArrayEncoder
-	pae := &primitiveArrayCollector{}
-	enc(c, pae)
-	if len(pae.items) != 1 {
-		t.Fatalf("expected 1 encoded item, got %d", len(pae.items))
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "full_import_method",
+			in:   "github.com/arifirdaus3/ucv/backend/usecase.(*scrapeSaver).saveDB",
+			want: "usecase.(*scrapeSaver).saveDB",
+		},
+		{
+			name: "full_import_func",
+			in:   "github.com/arifirdaus3/afkit/afchi.logByStatus",
+			want: "afchi.logByStatus",
+		},
+		{
+			name: "no_slash",
+			in:   "main.main",
+			want: "main.main",
+		},
+		{
+			name: "empty",
+			in:   "",
+			want: "",
+		},
 	}
-	got := pae.items[0]
-	want := "afkit/aflog/init.go:42"
-	if got != want {
-		t.Fatalf("expected %q, got %q", want, got)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := shortFunction(tt.in); got != tt.want {
+				t.Fatalf("shortFunction(%q): got %q want %q", tt.in, got, tt.want)
+			}
+		})
 	}
 }
 
-// primitiveArrayCollector implements zapcore.PrimitiveArrayEncoder for test capture.
+func TestShortCallerEncoder_PackageFileLine(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		file string
+		line int
+		want string
+	}{
+		{
+			name: "module_cache",
+			file: "/home/arfids/go/pkg/mod/github.com/arifirdaus3/afkit@v0.0.0-20260716151430-2f46d1aab62c/afchi/logger.go",
+			line: 132,
+			want: "afchi/logger.go:132",
+		},
+		{
+			name: "local_checkout",
+			file: "/home/arfids/project/afkit/aflog/init.go",
+			line: 42,
+			want: "aflog/init.go:42",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c := zapcore.NewEntryCaller(0, tt.file, tt.line, true)
+			pae := &primitiveArrayCollector{}
+			zapcore.ShortCallerEncoder(c, pae)
+			if len(pae.items) != 1 {
+				t.Fatalf("expected 1 encoded item, got %d", len(pae.items))
+			}
+			if got := pae.items[0]; got != tt.want {
+				t.Fatalf("caller: got %q want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestShortFuncCore_WriteShortensFunction(t *testing.T) {
+	t.Parallel()
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	wrapped := &shortFuncCore{Core: core}
+	logger := zap.New(wrapped, zap.AddCaller())
+
+	logger.Info("hi")
+
+	entries := logs.All()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	fn := entries[0].Caller.Function
+	if strings.Contains(fn, "/") {
+		t.Fatalf("expected shortened func without '/', got %q", fn)
+	}
+	if !strings.HasSuffix(fn, ".TestShortFuncCore_WriteShortensFunction") &&
+		!strings.Contains(fn, "TestShortFuncCore_WriteShortensFunction") {
+		t.Fatalf("unexpected func: %q", fn)
+	}
+}
+
 type primitiveArrayCollector struct{ items []string }
 
 func (p *primitiveArrayCollector) AppendBool(bool)                    { p.items = append(p.items, "") }
